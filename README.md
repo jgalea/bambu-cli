@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/PYTHON-3.9%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org)
 [![Built by](https://img.shields.io/badge/BUILT%20BY-JGALEA-8A2BE2?style=for-the-badge&logo=github&logoColor=white)](https://github.com/jgalea)
 
-**Manage your Bambu Lab cloud account from the terminal: filament library, printers, print history and MakerWorld collections.**
+**Manage your Bambu Lab cloud account from the terminal: filament library, printers, print history and MakerWorld collections, plus model search across MakerWorld and Printables.**
 
 </div>
 
@@ -36,6 +36,9 @@ In a terminal, `bambu login --email you@example.com` asks for your password inst
     bambu printers [--json]
     bambu history [--limit 20] [--json]
     bambu collections [--json]
+    bambu search phone stand [--site makerworld|printables] [--limit 10] [--json]
+
+`search` needs no login. It queries each site's own search and shows likes, downloads and a link per model.
 
 The filament library is the same one Bambu Studio's and Bambu Handy's Filament Manager show. `filament add` takes Bambu's colour names when Bambu Studio is installed, since it reads them from Studio's colour table; otherwise pass a hex colour like `#FF6A13`.
 
@@ -43,6 +46,7 @@ The filament library is the same one Bambu Studio's and Bambu Handy's Filament M
 
 - Spools live at `/v1/design-user-service/my/filament/v2`. `POST` creates one spool and `PUT` replaces a whole record, `id` included. A create needs `createType` (`"manual"`), `filamentVendor`, `filamentType`, `filamentName`, `filamentId`, `isSupport`, `color` (`#RRGGBBAA`) and `colorType` (an integer, `0` for single colour). `netWeight` is the grams left and `totalNetWeight` the full spool.
 - The filament catalogue is at `GET /v1/design-user-service/filament/config`.
+- MakerWorld search is `GET /v1/search-service/select/design2?keyword=...`; Printables search is the `searchPrints2` query on its public GraphQL API.
 - `PUT` and `GET` need only the `Authorization: Bearer <token>` header.
 
 The endpoint reference that made this possible is [OpenBambuAPI](https://github.com/Doridian/OpenBambuAPI).

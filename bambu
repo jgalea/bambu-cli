@@ -231,6 +231,55 @@ def cmd_collections(a):
               f"{'  (default)' if c.get('isDefault') else ''}")
 
 
+def search_makerworld(q, limit):
+    r = call("GET", "/v1/search-service/select/design2", params={"keyword": q, "limit": limit, "offset": 0}, auth=False)
+    return r.get("total", 0), [{
+        "site": "makerworld", "title": d.get("title"), "author": (d.get("designCreator") or {}).get("name"),
+        "likes": d.get("likeCount"), "downloads": d.get("downloadCount"), "makes": d.get("printCount"),
+        "url": f"https://makerworld.com/en/models/{d['id']}-{d.get('slug') or ''}"} for d in r.get("hits") or []]
+
+
+def search_printables(q, limit):
+    query = ("query($q: String!, $n: Int) { searchPrints2(query: $q, limit: $n) { totalCount items "
+             "{ id name slug likesCount downloadCount makesCount user { publicUsername } } } }")
+    req = urllib.request.Request("https://api.printables.com/graphql/", method="POST",
+                                 data=json.dumps({"query": query, "variables": {"q": q, "n": limit}}).encode(),
+                                 headers={"Content-Type": "application/json", **HEADERS})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        body = json.loads(resp.read())
+    if body.get("errors"):
+        sys.exit(f"Printables: {body['errors'][0].get('message')}")
+    r = body["data"]["searchPrints2"]
+    return r.get("totalCount", 0), [{
+        "site": "printables", "title": d.get("name"), "author": (d.get("user") or {}).get("publicUsername"),
+        "likes": d.get("likesCount"), "downloads": d.get("downloadCount"), "makes": d.get("makesCount"),
+        "url": f"https://www.printables.com/model/{d['id']}-{d.get('slug') or ''}"} for d in r.get("items") or []]
+
+
+SEARCHERS = {"makerworld": search_makerworld, "printables": search_printables}
+
+
+def cmd_search(a):
+    q = " ".join(a.query)
+    sites = list(SEARCHERS) if a.site == "all" else [a.site]
+    results = {}
+    for site in sites:
+        try:
+            results[site] = SEARCHERS[site](q, a.limit)
+        except (urllib.error.URLError, SystemExit, KeyError, TypeError, ValueError) as e:
+            print(f"{site}: search failed ({e})", file=sys.stderr)
+    if not results:
+        sys.exit(1)
+    if a.json:
+        return out([m for _, ms in results.values() for m in ms])
+    for site, (total, models) in results.items():
+        print(f"{site}  ({total} results)")
+        for m in models:
+            print(f"  {m['likes'] or 0:>7} likes {m['downloads'] or 0:>8} dl  {m['title']}  by {m['author']}")
+            print(f"          {m['url']}")
+        print()
+
+
 def main():
     ap = argparse.ArgumentParser(prog="bambu", description=__doc__)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -249,6 +298,13 @@ def main():
         if extra:
             p.add_argument("--limit", type=int, default=20)
         p.set_defaults(fn=fn)
+
+    p = sp.add_parser("search", help="search models on MakerWorld and Printables")
+    p.add_argument("query", nargs="+")
+    p.add_argument("--site", choices=["all", *SEARCHERS], default="all")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_search)
 
     fp = sp.add_parser("filament", help="filament library (Filament Manager)").add_subparsers(dest="sub", required=True)
     p = fp.add_parser("list", help="spools in your library")
