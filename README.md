@@ -43,6 +43,6 @@ The filament library is the same one Bambu Studio's and Bambu Handy's Filament M
 
 - Spools live at `/v1/design-user-service/my/filament/v2`. `POST` creates one spool and `PUT` replaces a whole record, `id` included. A create needs `createType` (`"manual"`), `filamentVendor`, `filamentType`, `filamentName`, `filamentId`, `isSupport`, `color` (`#RRGGBBAA`) and `colorType` (an integer, `0` for single colour). `netWeight` is the grams left and `totalNetWeight` the full spool.
 - The filament catalogue is at `GET /v1/design-user-service/filament/config`.
-- Requests carry Bambu Studio's `X-BBL-*` client headers, which the API expects.
+- `PUT` and `GET` need only the `Authorization: Bearer <token>` header.
 
 The endpoint reference that made this possible is [OpenBambuAPI](https://github.com/Doridian/OpenBambuAPI).

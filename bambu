@@ -12,18 +12,7 @@ import urllib.request
 
 API = "https://api.bambulab.com"
 KC_SERVICE = "bambu-cli"
-VER = "02.09.02.62"
-HEADERS = {
-    "User-Agent": f"bambu_network_agent/{VER}",
-    "X-BBL-Client-Name": "BambuStudio",
-    "X-BBL-Client-Type": "slicer",
-    "X-BBL-Client-Version": VER,
-    "X-BBL-Agent-Version": VER,
-    "X-BBL-Language": "en-US",
-    "X-BBL-OS-Type": "macos",
-    "X-BBL-Agent-OS-Type": "macos",
-    "X-BBL-Executable-info": "{}",
-}
+HEADERS = {"User-Agent": "bambu-cli"}
 
 
 def kc_get():
