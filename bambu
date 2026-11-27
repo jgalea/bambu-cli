@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""bambu: Bambu Lab cloud account CLI (unofficial API at api.bambulab.com)."""
+import argparse
+import getpass
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://api.bambulab.com"
+KC_SERVICE = "bambu-cli"
+VER = "02.09.02.62"
+HEADERS = {
+    "User-Agent": f"bambu_network_agent/{VER}",
+    "X-BBL-Client-Name": "BambuStudio",
+    "X-BBL-Client-Type": "slicer",
+    "X-BBL-Client-Version": VER,
+    "X-BBL-Agent-Version": VER,
+    "X-BBL-Language": "en-US",
+    "X-BBL-OS-Type": "macos",
+    "X-BBL-Agent-OS-Type": "macos",
+    "X-BBL-Executable-info": "{}",
+}
+
+
+def kc_get():
+    r = subprocess.run(["security", "find-generic-password", "-s", KC_SERVICE, "-w"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def kc_set(account, token):
+    if any(c in account + token for c in '"\\\n\r\0'):
+        sys.exit("Refusing to store a value with quotes, backslashes or newlines.")
+    while subprocess.run(["security", "delete-generic-password", "-s", KC_SERVICE], capture_output=True).returncode == 0:
+        pass  # one token item per service, so kc_get never returns a stale account's token
+    # security -i reads the command from stdin, so the token never appears in argv / ps
+    subprocess.run(["security", "-i"], input=f'add-generic-password -U -a "{account}" -s {KC_SERVICE} -w "{token}"\n',
+                   text=True, check=True, capture_output=True)
+
+
+def call(method, path, body=None, auth=True, params=None, token=None):
+    url = API + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    headers = {"Content-Type": "application/json", **HEADERS}
+    if auth:
+        tok = token or kc_get()
+        if not tok:
+            sys.exit("Not logged in. Run: bambu login")
+        headers["Authorization"] = f"Bearer {tok}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read().decode()
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode()[:400]
+        if e.code == 401:
+            sys.exit("401: token expired or invalid. Run: bambu login")
+        sys.exit(f"HTTP {e.code} on {method} {path}: {msg}")
+    return json.loads(raw) if raw else {}
+
+
+def cmd_login(a):
+    email = a.email or input("Bambu account email: ").strip()
+    if a.send_code:
+        call("POST", "/v1/user-service/user/sendemail/code",
+             {"email": email, "type": "codeLogin"}, auth=False)
+        print(f"Code sent to {email}. Finish with: bambu login --email {email} --code <CODE>")
+        return
+    if a.code:
+        r = call("POST", "/v1/user-service/user/login",
+                 {"account": email, "code": a.code.strip()}, auth=False)
+    elif not sys.stdin.isatty():
+        sys.exit("No terminal for a password prompt. Use: bambu login --email <EMAIL> --send-code, "
+                 "then --code <CODE>")
+    else:
+        r = call("POST", "/v1/user-service/user/login",
+                 {"account": email, "password": getpass.getpass("Password: ")}, auth=False)
+        if r.get("loginType") == "verifyCode":
+            call("POST", "/v1/user-service/user/sendemail/code",
+                 {"email": email, "type": "codeLogin"}, auth=False)
+            print(f"Bambu sent a verification code to {email}.")
+            r = call("POST", "/v1/user-service/user/login",
+                     {"account": email, "code": input("Code: ").strip()}, auth=False)
+        elif r.get("loginType") == "tfa":
+            sys.exit("This account uses 2FA; not supported yet.")
+    tok = r.get("accessToken")
+    if a.debug:
+        print("response fields:", {k: (type(v).__name__, len(str(v))) for k, v in r.items()})
+    if not tok:
+        sys.exit(f"Login failed: {r.get('message') or r.get('error') or 'no token returned'}")
+    call("GET", "/v1/iot-service/api/user/bind", token=tok)  # exits on 401 before saving a bad token
+    kc_set(email, tok)
+    if kc_get() != tok:
+        sys.exit("Token verified, but Keychain stored it differently. Not saved correctly.")
+    days = int(r.get("expiresIn") or 0) // 86400
+    print(f"Logged in as {email}. Token saved to Keychain ({KC_SERVICE}), valid ~{days} days.")
+
+
+def out(obj):
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+FIL = "/v1/design-user-service/my/filament/v2"
+COLOR_FILE = os.path.expanduser(
+    "~/Library/Application Support/BambuStudio/system/BBL/filament/filaments_color_codes.json")
+SPOOL_FIELDS = ["id", "createType", "filamentVendor", "filamentType", "filamentName", "filamentId",
+                "color", "colorType", "colors", "isSupport", "netWeight", "totalNetWeight", "note"]
+
+
+def catalog():
+    return {f["filamentId"]: f for f in call("GET", "/v1/design-user-service/filament/config")["filamentSettings"]}
+
+
+def resolve_filament(cat, q):
+    if q in cat:
+        return cat[q]
+    hits = [f for f in cat.values() if f["filamentName"].lower() == q.lower() and f["filamentVendor"] == "Bambu Lab"]
+    hits = hits or [f for f in cat.values() if f["filamentName"].lower() == q.lower()]
+    if not hits:
+        sys.exit(f"Unknown filament '{q}'. See: bambu filament catalog")
+    return hits[0]
+
+
+def resolve_color(filament_id, q):
+    if q.startswith("#"):
+        h = q.upper()
+        return h if len(h) == 9 else h + "FF"
+    try:
+        data = json.load(open(COLOR_FILE))["data"]
+    except OSError:
+        sys.exit("Colour names need Bambu Studio installed; pass a hex like #FF0000 instead.")
+    for c in data:
+        if c.get("fila_id") == filament_id and (c.get("fila_color_name") or {}).get("en", "").lower() == q.lower():
+            return c["fila_color"][0].upper()
+    names = sorted({(c.get("fila_color_name") or {}).get("en") for c in data if c.get("fila_id") == filament_id})
+    sys.exit(f"No colour '{q}' for {filament_id}. Known: {', '.join(n for n in names if n)}")
+
+
+def color_name(filament_id, hexcode):
+    try:
+        data = json.load(open(COLOR_FILE))["data"]
+    except OSError:
+        return ""
+    for c in data:
+        if c.get("fila_id") == filament_id and [x.upper() for x in c.get("fila_color", [])] == [hexcode.upper()]:
+            return (c.get("fila_color_name") or {}).get("en", "")
+    return ""
+
+
+def spools():
+    return call("GET", FIL).get("hits", [])
+
+
+def cmd_fil_list(a):
+    rows = spools()
+    if a.json:
+        return out(rows)
+    for s in rows:
+        w = s.get("netWeight")
+        name = color_name(s["filamentId"], s.get("color") or "") or s.get("color")
+        print(f"{s['id']:>10}  {s['filamentName']:<22} {name:<18} {str(w) + ' g' if w is not None else '-':>7}"
+              f"{'  in printer' if s.get('inPrinter') else ''}{'  depleted' if s.get('depleted') else ''}"
+              f"{'  ' + s['note'] if s.get('note') else ''}")
+    print(f"{len(rows)} spools")
+
+
+def cmd_fil_catalog(a):
+    for f in sorted(catalog().values(), key=lambda f: (f["filamentVendor"] != "Bambu Lab", f["filamentVendor"], f["filamentName"])):
+        if a.all or f["filamentVendor"] == "Bambu Lab":
+            print(f"{f['filamentId']:<8} {f['filamentVendor']:<14} {f['filamentName']:<28} {f['filamentType']}")
+
+
+def cmd_fil_add(a):
+    if a.qty < 1:
+        sys.exit("--qty must be at least 1")
+    f = resolve_filament(catalog(), a.filament)
+    body = {"createType": "manual", "filamentVendor": f["filamentVendor"], "filamentType": f["filamentType"],
+            "filamentName": f["filamentName"], "filamentId": f["filamentId"], "isSupport": f["isSupport"],
+            "color": resolve_color(f["filamentId"], a.color), "colorType": 0,
+            "netWeight": a.weight, "totalNetWeight": a.weight, "note": a.note or ""}
+    if a.dry_run:
+        return out({"quantity": a.qty, "spool": body})
+    for _ in range(a.qty):
+        call("POST", FIL, body)
+    print(f"Added {a.qty} x {f['filamentName']} {a.color} ({a.weight} g)")
+
+
+def cmd_fil_set(a):
+    cur = next((s for s in spools() if str(s["id"]) == str(a.id)), None)
+    if not cur:
+        sys.exit(f"No spool {a.id}")
+    body = {k: cur.get(k) for k in SPOOL_FIELDS}
+    if a.weight is not None:
+        body["netWeight"] = a.weight
+        if not body.get("totalNetWeight") or a.weight > body["totalNetWeight"]:
+            body["totalNetWeight"] = a.weight
+    if a.note is not None:
+        body["note"] = a.note
+    if a.color:
+        body["color"] = resolve_color(cur["filamentId"], a.color)
+    call("PUT", FIL, body)
+    print(f"Updated spool {a.id}")
+
+
+def cmd_whoami(a):
+    p = call("GET", "/v1/design-user-service/my/preference")
+    print(f"{p.get('name') or p.get('handle')}  uid={p.get('uid')}")
+
+
+def cmd_printers(a):
+    devs = call("GET", "/v1/iot-service/api/user/bind").get("devices", [])
+    if a.json:
+        return out([{k: v for k, v in d.items() if k != "dev_access_code"} for d in devs])
+    for d in devs:
+        print(f"{d.get('name')}  {d.get('dev_product_name') or d.get('dev_model_name')}  "
+              f"{'online' if d.get('online') else 'offline'}  {d.get('print_status', '')}")
+    print(f"{len(devs)} printers bound to this account")
+
+
+def cmd_history(a):
+    r = call("GET", "/v1/user-service/my/tasks", params={"limit": a.limit})
+    if a.json:
+        return out(r)
+    for t in r.get("hits", []):
+        print(f"{str(t.get('startTime') or '')[:16]}  {t.get('status')}  {t.get('designTitle') or t.get('title')}  "
+              f"{t.get('weight', '')} g  {t.get('deviceName', '')}")
+    print(f"{r.get('total', 0)} prints")
+
+
+def cmd_collections(a):
+    r = call("GET", "/v1/design-service/my/favorites/listlite")
+    if a.json:
+        return out(r)
+    for c in r.get("hits", []):
+        print(f"{c['id']:>10}  {c['title']:<30} {c.get('designCnt', 0):>4} models"
+              f"{'  (default)' if c.get('isDefault') else ''}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="bambu", description=__doc__)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("login", help="log in and store the token in Keychain")
+    p.add_argument("--email")
+    p.add_argument("--send-code", action="store_true", help="email a login code (step 1 of code login)")
+    p.add_argument("--code", help="log in with the emailed code (step 2)")
+    p.add_argument("--debug", action="store_true", help="show login response field names and lengths")
+    p.set_defaults(fn=cmd_login)
+    sp.add_parser("whoami").set_defaults(fn=cmd_whoami)
+
+    for name, fn, extra in [("printers", cmd_printers, False), ("history", cmd_history, True),
+                            ("collections", cmd_collections, False)]:
+        p = sp.add_parser(name)
+        p.add_argument("--json", action="store_true")
+        if extra:
+            p.add_argument("--limit", type=int, default=20)
+        p.set_defaults(fn=fn)
+
+    fp = sp.add_parser("filament", help="filament library (Filament Manager)").add_subparsers(dest="sub", required=True)
+    p = fp.add_parser("list", help="spools in your library")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_fil_list)
+    p = fp.add_parser("catalog", help="filament types the library accepts")
+    p.add_argument("--all", action="store_true", help="include third-party vendors")
+    p.set_defaults(fn=cmd_fil_catalog)
+    p = fp.add_parser("add", help="add spools, e.g. add 'PLA Basic' Black --weight 1000 --qty 2")
+    p.add_argument("filament", help="filament id (GFA00) or name ('PLA Basic')")
+    p.add_argument("color", help="Bambu colour name ('Jade White') or hex (#FFFFFF)")
+    p.add_argument("--weight", type=int, default=1000, help="net filament grams (default 1000)")
+    p.add_argument("--qty", type=int, default=1)
+    p.add_argument("--note")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_fil_add)
+    p = fp.add_parser("set", help="update a spool's remaining weight, colour or note")
+    p.add_argument("id")
+    p.add_argument("--weight", type=int, help="remaining grams")
+    p.add_argument("--color")
+    p.add_argument("--note")
+    p.set_defaults(fn=cmd_fil_set)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
