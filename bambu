@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -280,6 +281,366 @@ def cmd_search(a):
         print()
 
 
+# --- AMS: one status report from the printer over its local MQTT feed (read-only) ---
+
+CONFIG_DIR = os.path.expanduser("~/.config/bambu-cli")
+PRINTERS_FILE = os.path.join(CONFIG_DIR, "printers.json")
+MQTT_PORT = 8883
+AMS_KEYS = ("ams", "vir_slot", "vt_tray")
+
+PALETTE = {
+    "black": ["000000", "161616"], "dark grey": ["3C3C3C", "545454"], "grey": ["8E9089", "898989", "A0A0A0"],
+    "light grey": ["C8C8C8", "D1D3D5"], "white": ["FFFFFF", "F5F5F0"], "beige": ["E8D5B0", "F7E6DE"],
+    "brown": ["7B4A2A", "9D432C"], "red": ["C12E1F", "E00000", "FF0000"], "dark red": ["7A1E1E"],
+    "orange": ["FF6A13", "FF8000"], "yellow": ["F4EE2A", "FEC600", "FFD700"], "gold": ["E4BD68"],
+    "green": ["00AE42", "1FA23A", "61C680"], "dark green": ["1E5631", "164B35"], "teal": ["008080", "00A0A0"],
+    "light blue": ["8BD5EE", "87CEEB"], "blue": ["0A2989", "0086D6", "0000FF"], "navy": ["0F1A40"],
+    "purple": ["5E43B7", "8E44AD"], "pink": ["F5A3C7", "E4007C"],
+}
+
+
+def _lab(hexcode):
+    h = hexcode.lstrip("#")[:6]
+    rgb = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    r, g, b = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    xyz = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047, 0.2126 * r + 0.7152 * g + 0.0722 * b, \
+        (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
+    f = [t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116 for t in xyz]
+    return 116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])
+
+
+def color_distance(a, b):
+    return sum((x - y) ** 2 for x, y in zip(_lab(a), _lab(b))) ** 0.5
+
+
+def plain_color(hexcode):
+    if not hexcode:
+        return None
+    return min(((color_distance(hexcode, ref), name) for name, refs in PALETTE.items() for ref in refs))[1]
+
+
+def _hex(value):
+    v = str(value or "").strip().lstrip("#").upper()
+    return "#" + v[:6] if len(v) >= 6 and all(c in "0123456789ABCDEF" for c in v[:8]) else None
+
+
+def _bits(value, start, count):
+    try:
+        n = int(value, 16) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError):
+        return None
+    return (n >> start) & ((1 << count) - 1)
+
+
+def _nozzle(extruder, nozzles):
+    # Two-nozzle printers number the right extruder 0 and the left 1; slicers map filaments to 1 = left, 2 = right.
+    if extruder is None:
+        return None, None
+    if nozzles < 2:
+        return None, 1
+    return ("right", 2) if extruder == 0 else ("left", 1)
+
+
+def _slot_name(ams_id, tray_id, nozzles):
+    if ams_id in (254, 255):
+        return "Ext" if nozzles < 2 else ("Ext-R" if ams_id == 255 else "Ext-L")
+    if ams_id >= 128:
+        return f"HT-{chr(65 + ams_id - 128)}"
+    return f"{chr(65 + ams_id)}{tray_id + 1}"
+
+
+def _remain(tray):
+    r = tray.get("remain")
+    if isinstance(r, bool) or not isinstance(r, int) or not 0 <= r <= 100:
+        return None
+    if r == 0 and str(tray.get("tray_weight", "0")) in ("0", ""):
+        return None
+    return r
+
+
+def _slot(tray, ams_id, tray_id, extruder, nozzles, loaded):
+    kind = tray.get("tray_type") or ""
+    side, fmap = _nozzle(extruder, nozzles)
+    colors = [c for c in (_hex(c) for c in tray.get("cols") or []) if c]
+    color = _hex(tray.get("tray_color")) if kind else None
+    return {
+        "slot": _slot_name(ams_id, tray_id, nozzles), "kind": "external" if ams_id in (254, 255) else "ams",
+        "ams": ams_id, "tray": tray_id, "empty": not kind, "type": kind or None,
+        "name": tray.get("tray_sub_brands") or None, "filament_id": tray.get("tray_info_idx") or None,
+        "color": color, "color_name": plain_color(color), "colors": colors if kind and len(colors) > 1 else [],
+        "remain": _remain(tray) if kind else None, "extruder": extruder, "nozzle": side, "filament_map": fmap,
+        "loaded": (ams_id, tray_id) in loaded,
+    }
+
+
+def parse_ams(report):
+    """Slots from one printer status report: AMS trays and external spools, with the nozzle each feeds."""
+    body = report.get("print", report) if isinstance(report, dict) else {}
+    extruder = ((body.get("device") or {}).get("extruder") or {})
+    infos = [e for e in extruder.get("info") or [] if isinstance(e, dict)]
+    nozzles = _bits(extruder.get("state"), 0, 4) if "state" in extruder else None
+    nozzles = nozzles or len(infos) or 1
+    loaded = set()
+    for e in infos:
+        snow = e.get("snow")
+        if isinstance(snow, int) and (_bits(e.get("info", 2), 1, 1) or 0):
+            loaded.add(((snow >> 8) & 0xFF, 0 if (snow >> 8) & 0xFF in (254, 255) else snow & 0xFF))
+    ams = body.get("ams") if isinstance(body.get("ams"), dict) else {}
+    if not infos:
+        now = str(ams.get("tray_now", ""))
+        if now.isdigit() and int(now) < 254:
+            loaded.add((int(now) >> 2, int(now) & 3))
+        elif now == "254":
+            loaded.add((255, 0))
+    slots = []
+    for unit in ams.get("ams") or []:
+        try:
+            ams_id = int(unit.get("id"))
+        except (TypeError, ValueError):
+            continue
+        ext = _bits(unit["info"], 8, 4) if "info" in unit else 0
+        ext = None if ext == 0xE else ext
+        for tray in unit.get("tray") or []:
+            try:
+                tray_id = int(tray.get("id"))
+            except (TypeError, ValueError):
+                continue
+            slots.append(_slot(tray, ams_id, tray_id, ext, nozzles, loaded))
+    virtual = body.get("vir_slot")
+    if not isinstance(virtual, list):
+        virtual = [dict(body["vt_tray"], id="255")] if isinstance(body.get("vt_tray"), dict) else []
+    for tray in virtual:
+        try:
+            ams_id = int(tray.get("id"))
+        except (TypeError, ValueError):
+            continue
+        ext = 0 if nozzles < 2 or ams_id == 255 else 1
+        slots.append(_slot(tray, ams_id, 0, ext, nozzles, loaded))
+    return {"nozzles": nozzles, "slots": slots}
+
+
+def lan_ip(text):
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if ip.is_multicast or ip.is_loopback or ip.is_unspecified or not (ip.is_private or ip.is_link_local):
+        return None
+    return str(ip)
+
+
+def load_printers():
+    try:
+        with open(PRINTERS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_printers(data):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = PRINTERS_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, PRINTERS_FILE)
+
+
+def ssdp_find(serial, timeout):
+    """Asks the network for Bambu printers (SSDP M-SEARCH) and returns the LAN address of the one with this serial."""
+    import socket
+    query = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1990\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
+             "ST: urn:bambulab-com:device:3dprinter:1\r\n\r\n").encode()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        deadline, asked = time.monotonic() + timeout, 0.0
+        while time.monotonic() < deadline:
+            if time.monotonic() - asked > 2:
+                sock.sendto(query, ("239.255.255.250", 1990))
+                asked = time.monotonic()
+            sock.settimeout(max(0.1, min(1.0, deadline - time.monotonic())))
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            headers = {}
+            for line in data.decode("utf-8", "replace").splitlines():
+                k, sep, v = line.partition(":")
+                if sep:
+                    headers[k.strip().lower()] = v.strip()
+            if headers.get("usn") == serial and lan_ip(addr[0]):
+                return addr[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    return None
+
+
+class MQTTError(Exception):
+    pass
+
+
+def _mqtt_str(s):
+    b = s.encode()
+    return len(b).to_bytes(2, "big") + b
+
+
+def _mqtt_packet(first, body):
+    n, length = len(body), bytearray()
+    while True:
+        byte, n = n % 128, n // 128
+        length.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes([first]) + bytes(length) + body
+
+
+def _recv(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise MQTTError("the printer closed the connection")
+        buf += chunk
+    return buf
+
+
+def _read_packet(sock):
+    first = _recv(sock, 1)[0]
+    length, shift = 0, 0
+    while True:
+        byte = _recv(sock, 1)[0]
+        length |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            break
+        shift += 7
+        if shift > 21:
+            raise MQTTError("malformed packet from the printer")
+    return first, _recv(sock, length)
+
+
+def mqtt_report(sock, serial, code, want, deadline):
+    """Subscribe to the printer's report topic and return the first report want() accepts.
+    Sends only CONNECT, SUBSCRIBE, PUBACK (for QoS 1 reports) and DISCONNECT: never a PUBLISH."""
+    client = "bambu-cli-" + os.urandom(4).hex()
+    flags = 0x80 | 0x40 | 0x02  # username, password, clean session
+    body = _mqtt_str("MQTT") + bytes([4, flags]) + (60).to_bytes(2, "big") + _mqtt_str(client) \
+        + _mqtt_str("bblp") + _mqtt_str(code)
+    sock.sendall(_mqtt_packet(0x10, body))
+    kind, ack = _read_packet(sock)
+    if kind >> 4 != 2 or len(ack) < 2 or ack[1] != 0:
+        raise MQTTError("the printer refused the connection (check that LAN access is on for this printer)")
+    sock.sendall(_mqtt_packet(0x82, (1).to_bytes(2, "big") + _mqtt_str(f"device/{serial}/report") + b"\x00"))
+    try:
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                first, pkt = _read_packet(sock)
+            except OSError:
+                break
+            if first >> 4 != 3:
+                continue
+            qos = (first >> 1) & 3
+            off = 2 + int.from_bytes(pkt[:2], "big")
+            if qos:
+                sock.sendall(_mqtt_packet(0x40, pkt[off:off + 2]))
+                off += 2
+            try:
+                msg = json.loads(pkt[off:])
+            except ValueError:
+                continue
+            if want(msg):
+                return msg
+    finally:
+        try:
+            sock.sendall(b"\xe0\x00")
+        except OSError:
+            pass
+    raise MQTTError("no AMS report arrived in time")
+
+
+def live_report(device, host, timeout):
+    import hashlib
+    import socket
+    import ssl
+    serial, saved = device["serial"], load_printers()
+    known = saved.get(serial) or {}
+    deadline = time.monotonic() + timeout
+    cached = None if host else lan_ip(known.get("host") or "")
+    host = host or cached or ssdp_find(serial, min(timeout, 30))
+    if not host:
+        raise MQTTError("printer not found on the local network; pass --host")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # self-signed: pinned on first use below
+    try:
+        raw = socket.create_connection((host, MQTT_PORT), timeout=min(5, timeout))
+    except OSError as e:
+        found = ssdp_find(serial, max(1, min(10, deadline - time.monotonic()))) if cached else None
+        if not found or found == host:
+            raise MQTTError(f"can't reach the printer ({e.strerror or e})") from e
+        host = found
+        raw = socket.create_connection((host, MQTT_PORT), timeout=min(5, timeout))
+    with raw, ctx.wrap_socket(raw) as sock:
+        fingerprint = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+        if known.get("cert_sha256") and known["cert_sha256"] != fingerprint:
+            raise MQTTError(f"the printer's certificate changed; if that's expected, remove it from {PRINTERS_FILE}")
+        report = mqtt_report(sock, serial, device["code"], lambda m: any(k in (m.get("print") or {}) for k in AMS_KEYS),
+                             deadline)
+    saved[serial] = {"host": host, "cert_sha256": fingerprint}
+    save_printers(saved)
+    return report
+
+
+def pick_printer(name):
+    devices = [d for d in call("GET", "/v1/iot-service/api/user/print", params={"force": "true"}).get("devices") or []
+               if isinstance(d, dict) and d.get("dev_id") and d.get("dev_access_code")]
+    if name:
+        devices = [d for d in devices if (d.get("dev_name") or d.get("name") or "").lower() == name.lower()]
+    if not devices:
+        sys.exit(f"No printer named {name} on this account." if name else "No printer bound to this account.")
+    d = devices[0]
+    return {"serial": str(d["dev_id"]), "code": str(d["dev_access_code"]), "name": d.get("dev_name") or d.get("name"),
+            "model": d.get("dev_product_name")}
+
+
+def cmd_ams(a):
+    if a.report:
+        try:
+            if a.report == "-":
+                report = json.load(sys.stdin)
+            else:
+                with open(a.report) as f:
+                    report = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"Can't read the report: {e}")
+        result = {"printer": None, "model": None, **parse_ams(report)}
+    else:
+        device = pick_printer(a.printer)
+        try:
+            report = live_report(device, a.host, a.timeout)
+        except MQTTError as e:
+            sys.exit(f"Couldn't read the AMS: {e}")
+        except OSError as e:
+            sys.exit(f"Couldn't read the AMS: can't reach the printer ({e.strerror or e})")
+        result = {"printer": device["name"], "model": device["model"], **parse_ams(report)}
+    if a.json:
+        return out(result)
+    if result["printer"]:
+        print(f"{result['printer']}  ({result['nozzles']} nozzle{'s' if result['nozzles'] > 1 else ''})")
+    for s in result["slots"]:
+        feeds = f"{s['nozzle']} nozzle" if s["nozzle"] else ""
+        if s["empty"]:
+            print(f"{s['slot']:<6} {'empty':<30} {'':<18} {'':>5}  {feeds}")
+            continue
+        color = f"{s['color'] or '-'} {s['color_name'] or ''}"
+        remain = f"{s['remain']}%" if s["remain"] is not None else "-"
+        label = f"{s['type']} ({s['name']})" if s["name"] and s["name"] != s["type"] else s["type"]
+        print(f"{s['slot']:<6} {label:<30} {color:<18} {remain:>5}  {feeds}{'  loaded' if s['loaded'] else ''}")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="bambu", description=__doc__)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -305,6 +666,14 @@ def main():
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_search)
+
+    p = sp.add_parser("ams", help="what's loaded in the AMS and external spools, read live from the printer")
+    p.add_argument("--printer", help="printer name, if the account has several")
+    p.add_argument("--host", help="printer's LAN address (found automatically otherwise)")
+    p.add_argument("--timeout", type=float, default=30, help="seconds to wait for the printer (default 30)")
+    p.add_argument("--report", metavar="FILE", help="read a saved status report from FILE ('-' for stdin) instead")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ams)
 
     fp = sp.add_parser("filament", help="filament library (Filament Manager)").add_subparsers(dest="sub", required=True)
     p = fp.add_parser("list", help="spools in your library")
