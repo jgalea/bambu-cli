@@ -85,6 +85,11 @@ class ParseOtherPrinters(unittest.TestCase):
         self.assertIsNone(slot["nozzle"])
         self.assertIsNone(slot["filament_map"])
 
+    def test_malformed_reports_give_no_slots(self):
+        for report in ({"print": None}, {"print": {"ams": {"ams": [None, {"id": "0", "tray": [None, "x"]}]}, "vir_slot": [None]}},
+                       {"print": {"device": {"extruder": {"info": [{"snow": 256}]}}}}):
+            self.assertEqual(bambu.parse_ams(report)["slots"], [], report)
+
     def test_plain_colour_names(self):
         for hexcode, name in [("#000000", "black"), ("#FFFFFF", "white"), ("#8E9089", "grey"), ("#C12E1F", "red"),
                               ("#00AE42", "green"), ("#0A2989", "blue"), ("#F4EE2A", "yellow")]:
@@ -127,6 +132,10 @@ class Mqtt(unittest.TestCase):
         self.assertEqual(kinds, [1, 8, 4, 14], "CONNECT, SUBSCRIBE, PUBACK, DISCONNECT only")
         self.assertNotIn(3, kinds)
         self.assertIn(b"device/SERIAL/report", sock.sent[1])
+
+    def test_oversized_packet_is_refused(self):
+        with self.assertRaises(bambu.MQTTError):
+            bambu._read_packet(FakeSock([bytes([0x30, 0xFF, 0xFF, 0xFF, 0x7F])]))
 
     def test_refused_connection(self):
         sock = FakeSock([bytes([0x20, 2, 0, 5])])

@@ -287,6 +287,7 @@ CONFIG_DIR = os.path.expanduser("~/.config/bambu-cli")
 PRINTERS_FILE = os.path.join(CONFIG_DIR, "printers.json")
 MQTT_PORT = 8883
 AMS_KEYS = ("ams", "vir_slot", "vt_tray")
+MAX_PACKET = 4 * 1024 * 1024
 
 PALETTE = {
     "black": ["000000", "161616"], "dark grey": ["3C3C3C", "545454"], "grey": ["8E9089", "898989", "A0A0A0"],
@@ -375,16 +376,19 @@ def _slot(tray, ams_id, tray_id, extruder, nozzles, loaded):
 
 def parse_ams(report):
     """Slots from one printer status report: AMS trays and external spools, with the nozzle each feeds."""
-    body = report.get("print", report) if isinstance(report, dict) else {}
-    extruder = ((body.get("device") or {}).get("extruder") or {})
+    body = report.get("print", report) if isinstance(report, dict) else None
+    body = body if isinstance(body, dict) else {}
+    device = body.get("device") if isinstance(body.get("device"), dict) else {}
+    extruder = device.get("extruder") if isinstance(device.get("extruder"), dict) else {}
     infos = [e for e in extruder.get("info") or [] if isinstance(e, dict)]
     nozzles = _bits(extruder.get("state"), 0, 4) if "state" in extruder else None
     nozzles = nozzles or len(infos) or 1
     loaded = set()
     for e in infos:
         snow = e.get("snow")
-        if isinstance(snow, int) and (_bits(e.get("info", 2), 1, 1) or 0):
-            loaded.add(((snow >> 8) & 0xFF, 0 if (snow >> 8) & 0xFF in (254, 255) else snow & 0xFF))
+        if isinstance(snow, int) and _bits(e.get("info"), 1, 1):  # bit 1: this nozzle has filament in it
+            unit = (snow >> 8) & 0xFF
+            loaded.add((unit, 0 if unit in (254, 255) else snow & 0xFF))
     ams = body.get("ams") if isinstance(body.get("ams"), dict) else {}
     if not infos:
         now = str(ams.get("tray_now", ""))
@@ -394,6 +398,8 @@ def parse_ams(report):
             loaded.add((255, 0))
     slots = []
     for unit in ams.get("ams") or []:
+        if not isinstance(unit, dict):
+            continue
         try:
             ams_id = int(unit.get("id"))
         except (TypeError, ValueError):
@@ -401,6 +407,8 @@ def parse_ams(report):
         ext = _bits(unit["info"], 8, 4) if "info" in unit else 0
         ext = None if ext == 0xE else ext
         for tray in unit.get("tray") or []:
+            if not isinstance(tray, dict):
+                continue
             try:
                 tray_id = int(tray.get("id"))
             except (TypeError, ValueError):
@@ -410,6 +418,8 @@ def parse_ams(report):
     if not isinstance(virtual, list):
         virtual = [dict(body["vt_tray"], id="255")] if isinstance(body.get("vt_tray"), dict) else []
     for tray in virtual:
+        if not isinstance(tray, dict):
+            continue
         try:
             ams_id = int(tray.get("id"))
         except (TypeError, ValueError):
@@ -440,9 +450,10 @@ def load_printers():
 
 
 def save_printers(data):
+    import tempfile
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    tmp = PRINTERS_FILE + ".tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".printers-")  # created 0600
+    with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=1)
     os.replace(tmp, PRINTERS_FILE)
 
@@ -518,6 +529,8 @@ def _read_packet(sock):
         shift += 7
         if shift > 21:
             raise MQTTError("malformed packet from the printer")
+    if length > MAX_PACKET:
+        raise MQTTError("the printer sent an oversized packet")
     return first, _recv(sock, length)
 
 
