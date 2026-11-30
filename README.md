@@ -34,14 +34,14 @@ In a terminal, `bambu login --email you@example.com` asks for your password inst
     bambu filament add "PLA Basic" "Jade White" [--weight 1000] [--qty 2] [--note ...] [--dry-run]
     bambu filament set <id> [--weight 640] [--color Red] [--note ...]
     bambu printers [--json]
-    bambu ams [--printer NAME] [--host ADDRESS] [--timeout 30] [--json]
+    bambu ams [--printer NAME] [--host ADDRESS] [--ca-file FILE | --fingerprint SHA256] [--timeout 30] [--json]
     bambu history [--limit 20] [--json]
     bambu collections [--json]
     bambu search phone stand [--site makerworld|printables] [--limit 10] [--json]
 
 `search` needs no login. It queries each site's own search and shows likes, downloads and a link per model.
 
-`ams` lists every AMS slot and external spool on the printer: material, colour, remaining filament when the spool reports it, and which nozzle it feeds. It reads one status report over the printer's local MQTT connection, using the access code from your account, and only subscribes. It finds the printer with an SSDP query on the local network and keeps its address and certificate fingerprint in `~/.config/bambu-cli/printers.json`; a changed certificate stops the connection before the access code is sent. `--report FILE` (or `-` for stdin) parses a saved status report instead.
+`ams` lists every AMS slot and external spool on the printer: material, colour, remaining filament when the spool reports it, and which nozzle it feeds. It reads one status report over the printer's local MQTT connection, using the access code from your account, and only subscribes. It finds the printer with an SSDP query on the local network and remembers its address in `~/.config/bambu-cli/printers.json`. Before the access code is sent, the printer's certificate must chain to Bambu's printer CA (the `printer.cer` Bambu Studio ships, or `--ca-file`) and name the serial from your account; otherwise nothing is sent. Without the CA, pass `--host` with `--fingerprint`, the SHA-256 of a printer certificate you've confirmed. `--report FILE` (or `-` for stdin) parses a saved status report instead.
 
 The filament library is the same one Bambu Studio's and Bambu Handy's Filament Manager show. `filament add` takes Bambu's colour names when Bambu Studio is installed, since it reads them from Studio's colour table; otherwise pass a hex colour like `#FF6A13`.
 

@@ -574,20 +574,57 @@ def mqtt_report(sock, serial, code, want, deadline):
     raise MQTTError("no AMS report arrived in time")
 
 
-def live_report(device, host, timeout):
+PRINTER_CA = "/Applications/BambuStudio.app/Contents/Resources/cert/printer.cer"
+
+
+class TrustError(MQTTError):
+    pass
+
+
+def _cert_names(cert):
+    names = [v for rdn in cert.get("subject", ()) for k, v in rdn if k == "commonName"]
+    return names + [v for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+
+
+def open_printer_tls(raw, serial, ca_file, fingerprint=None):
+    """TLS to the printer, trusted only if its certificate chains to Bambu's printer CA and names this serial,
+    or (with an explicit fingerprint) matches that fingerprint exactly. Nothing is sent before this passes."""
     import hashlib
-    import socket
     import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False  # printers are reached by LAN address; the serial check below is the identity check
+    if fingerprint:
+        ctx.verify_mode = ssl.CERT_NONE  # trust comes from the fingerprint the user confirmed
+        sock = ctx.wrap_socket(raw)
+        seen = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+        if seen != fingerprint.lower().replace(":", ""):
+            sock.close()
+            raise TrustError("the printer's certificate doesn't match --fingerprint; not sending the access code")
+        return sock
+    if not ca_file or not os.path.isfile(ca_file):
+        raise TrustError(f"Bambu's printer CA isn't at {ca_file or PRINTER_CA} (it ships with Bambu Studio). "
+                         "Pass --ca-file, or --host with --fingerprint set to the printer certificate's SHA-256 you've confirmed")
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(cafile=ca_file)
+    try:
+        sock = ctx.wrap_socket(raw)
+    except ssl.SSLError as e:
+        raise TrustError("the printer's certificate isn't signed by Bambu's printer CA; not sending the access code. "
+                         "If you've confirmed this printer, pass --host with --fingerprint") from e
+    if serial not in _cert_names(sock.getpeercert()):
+        sock.close()
+        raise TrustError("the certificate belongs to a different device; not sending the access code")
+    return sock
+
+
+def live_report(device, host, timeout, ca_file=None, fingerprint=None):
+    import socket
     serial, saved = device["serial"], load_printers()
-    known = saved.get(serial) or {}
     deadline = time.monotonic() + timeout
-    cached = None if host else lan_ip(known.get("host") or "")
+    cached = None if host else lan_ip((saved.get(serial) or {}).get("host") or "")
     host = host or cached or ssdp_find(serial, min(timeout, 30))
     if not host:
         raise MQTTError("printer not found on the local network; pass --host")
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE  # self-signed: pinned on first use below
     try:
         raw = socket.create_connection((host, MQTT_PORT), timeout=min(5, timeout))
     except OSError as e:
@@ -596,13 +633,11 @@ def live_report(device, host, timeout):
             raise MQTTError(f"can't reach the printer ({e.strerror or e})") from e
         host = found
         raw = socket.create_connection((host, MQTT_PORT), timeout=min(5, timeout))
-    with raw, ctx.wrap_socket(raw) as sock:
-        fingerprint = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
-        if known.get("cert_sha256") and known["cert_sha256"] != fingerprint:
-            raise MQTTError(f"the printer's certificate changed; if that's expected, remove it from {PRINTERS_FILE}")
-        report = mqtt_report(sock, serial, device["code"], lambda m: any(k in (m.get("print") or {}) for k in AMS_KEYS),
-                             deadline)
-    saved[serial] = {"host": host, "cert_sha256": fingerprint}
+    with raw:
+        with open_printer_tls(raw, serial, ca_file or os.environ.get("BAMBU_PRINTER_CA") or PRINTER_CA, fingerprint) as sock:
+            report = mqtt_report(sock, serial, device["code"],
+                                 lambda m: any(k in (m.get("print") or {}) for k in AMS_KEYS), deadline)
+    saved[serial] = {"host": host}
     save_printers(saved)
     return report
 
@@ -631,9 +666,11 @@ def cmd_ams(a):
             sys.exit(f"Can't read the report: {e}")
         result = {"printer": None, "model": None, **parse_ams(report)}
     else:
+        if a.fingerprint and not a.host:
+            sys.exit("--fingerprint needs --host: a fingerprint is only trusted for an address you named")
         device = pick_printer(a.printer)
         try:
-            report = live_report(device, a.host, a.timeout)
+            report = live_report(device, a.host, a.timeout, a.ca_file, a.fingerprint)
         except MQTTError as e:
             sys.exit(f"Couldn't read the AMS: {e}")
         except OSError as e:
@@ -683,6 +720,8 @@ def main():
     p = sp.add_parser("ams", help="what's loaded in the AMS and external spools, read live from the printer")
     p.add_argument("--printer", help="printer name, if the account has several")
     p.add_argument("--host", help="printer's LAN address (found automatically otherwise)")
+    p.add_argument("--ca-file", help="Bambu printer CA bundle (default: the one Bambu Studio ships)")
+    p.add_argument("--fingerprint", help="trust the printer at --host by its certificate's SHA-256 instead of the CA")
     p.add_argument("--timeout", type=float, default=30, help="seconds to wait for the printer (default 30)")
     p.add_argument("--report", metavar="FILE", help="read a saved status report from FILE ('-' for stdin) instead")
     p.add_argument("--json", action="store_true")

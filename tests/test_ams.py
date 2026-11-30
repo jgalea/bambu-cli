@@ -1,4 +1,10 @@
 import contextlib
+import hashlib
+import shutil
+import ssl
+import subprocess
+import tempfile
+import threading
 import importlib.machinery
 import importlib.util
 import io
@@ -16,6 +22,9 @@ bambu = importlib.util.module_from_spec(spec)
 loader.exec_module(bambu)
 
 FIXTURE = HERE / "fixtures" / "x2d_report.json"
+
+
+REAL_CREATE_CONNECTION = socket.create_connection
 
 
 def no_network(*args, **kwargs):
@@ -148,23 +157,6 @@ class Mqtt(unittest.TestCase):
         first, data = bambu._read_packet(FakeSock([bambu._mqtt_packet(0x30, body)]))
         self.assertEqual((first, data), (0x30, body))
 
-    def test_changed_certificate_sends_nothing(self):
-        sock = FakeSock([])
-        sock.getpeercert = lambda binary_form=False: b"other-cert"
-        raw = mock.MagicMock()
-        raw.__enter__.return_value = raw
-        wrapped = mock.MagicMock()
-        wrapped.__enter__.return_value = sock
-        pins = {"SERIAL": {"host": "192.0.2.10", "cert_sha256": "0" * 64}}
-        with mock.patch("socket.create_connection", return_value=raw), \
-                mock.patch("ssl.SSLContext.wrap_socket", return_value=wrapped), \
-                mock.patch.object(bambu, "load_printers", return_value=pins), \
-                mock.patch.object(bambu, "save_printers") as save:
-            with self.assertRaises(bambu.MQTTError):
-                bambu.live_report({"serial": "SERIAL", "code": "test-code"}, None, 5)
-        self.assertEqual(sock.sent, [], "the access code is never sent to a printer whose certificate changed")
-        save.assert_not_called()
-
 
 class Reconnect(unittest.TestCase):
     def test_unreachable_saved_address_is_reported_without_sending_anything(self):
@@ -178,6 +170,125 @@ class Reconnect(unittest.TestCase):
                 bambu.live_report({"serial": "SERIAL", "code": "test-code"}, None, 5)
         find.assert_called_once()
         save.assert_not_called()
+
+
+OPENSSL_CFG = """[req]
+distinguished_name = dn
+[dn]
+[ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[leaf]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+"""
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl CLI to make test certificates")
+class PrinterTrust(unittest.TestCase):
+    """Real TLS on loopback: the access code goes out only to a certificate Bambu's CA signed for this serial."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        d = cls.dir
+        with open(os.path.join(d, "cfg"), "w") as f:
+            f.write(OPENSSL_CFG)
+
+        def run(*args):
+            subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
+
+        def key_req(name, cn):
+            run("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.csr",
+                "-subj", f"/CN={cn}", "-config", "cfg")
+
+        run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
+            "-subj", "/CN=Test printer CA", "-config", "cfg", "-extensions", "ca")
+        for name, cn in (("right", "SERIAL"), ("other", "OTHER-DEVICE")):
+            key_req(name, cn)
+            run("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+                "-out", f"{name}.pem", "-days", "2", "-extfile", "cfg", "-extensions", "leaf")
+        run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "spoof.key", "-out", "spoof.pem", "-days", "2",
+            "-subj", "/CN=SERIAL", "-config", "cfg", "-extensions", "leaf")
+        cls.ca = os.path.join(d, "ca.pem")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def serve(self, name):
+        """A TLS listener presenting certificate name; records every byte the client sends after the handshake."""
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(os.path.join(self.dir, f"{name}.pem"), os.path.join(self.dir, f"{name}.key"))
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.received = b""
+
+        def accept():
+            listener.settimeout(5)
+            try:
+                conn, _ = listener.accept()
+                with ctx.wrap_socket(conn, server_side=True) as tls:
+                    tls.settimeout(2)
+                    self.received = tls.recv(4096)  # the CONNECT, if the client sends one; then hang up
+            except (OSError, ssl.SSLError):
+                pass
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        return listener.getsockname()[1]
+
+    def connect(self, name, **kw):
+        port = self.serve(name)
+        with mock.patch("socket.create_connection", REAL_CREATE_CONNECTION), \
+                mock.patch.object(bambu, "MQTT_PORT", port), \
+                mock.patch.object(bambu, "load_printers", return_value={}), \
+                mock.patch.object(bambu, "save_printers"):
+            return bambu.live_report({"serial": "SERIAL", "code": "test-code"}, "127.0.0.1", 2, **kw)
+
+    def fingerprint(self, name):
+        with open(os.path.join(self.dir, f"{name}.pem")) as f:
+            return hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest()
+
+    def test_spoofed_self_signed_printer_gets_no_credential(self):
+        with self.assertRaisesRegex(bambu.TrustError, "isn't signed by Bambu's printer CA"):
+            self.connect("spoof", ca_file=self.ca)
+        self.assertNotIn(b"test-code", self.received)
+        self.assertEqual(self.received, b"")
+
+    def test_certificate_for_another_serial_is_refused(self):
+        with self.assertRaisesRegex(bambu.TrustError, "different device"):
+            self.connect("other", ca_file=self.ca)
+        self.assertEqual(self.received, b"")
+
+    def test_genuine_printer_gets_the_connect(self):
+        with self.assertRaises(bambu.MQTTError) as caught:
+            self.connect("right", ca_file=self.ca)  # the fake printer hangs up after CONNECT
+        self.assertNotIsInstance(caught.exception, bambu.TrustError)
+        self.assertEqual(self.received[0] >> 4, 1)
+        self.assertIn(b"test-code", self.received)
+
+    def test_missing_ca_refuses_instead_of_trusting_on_first_use(self):
+        with self.assertRaisesRegex(bambu.TrustError, "--fingerprint"):
+            self.connect("spoof", ca_file=os.path.join(self.dir, "missing.pem"))
+        self.assertEqual(self.received, b"")
+
+    def test_explicit_fingerprint(self):
+        with self.assertRaisesRegex(bambu.TrustError, "doesn't match --fingerprint"):
+            self.connect("spoof", fingerprint=self.fingerprint("right"))
+        self.assertEqual(self.received, b"")
+        with self.assertRaises(bambu.MQTTError) as caught:
+            self.connect("spoof", fingerprint=self.fingerprint("spoof"))
+        self.assertNotIsInstance(caught.exception, bambu.TrustError)
+        self.assertIn(b"test-code", self.received)
 
 
 class Command(unittest.TestCase):
