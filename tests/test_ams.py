@@ -221,74 +221,82 @@ class PrinterTrust(unittest.TestCase):
         shutil.rmtree(cls.dir, ignore_errors=True)
 
     def serve(self, name):
-        """A TLS listener presenting certificate name; records every byte the client sends after the handshake."""
+        """A TLS listener presenting certificate name. The thread records how the exchange ended."""
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(os.path.join(self.dir, f"{name}.pem"), os.path.join(self.dir, f"{name}.key"))
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        self.received = b""
+        outcome = {"received": None, "error": None}
 
         def accept():
             listener.settimeout(5)
             try:
                 conn, _ = listener.accept()
                 with ctx.wrap_socket(conn, server_side=True) as tls:
-                    tls.settimeout(2)
-                    self.received = tls.recv(4096)  # the CONNECT, if the client sends one; then hang up
-            except (OSError, ssl.SSLError):
-                pass
+                    tls.settimeout(5)
+                    outcome["received"] = tls.recv(4096)  # the CONNECT if one is sent, b"" if the client hangs up
+            except (OSError, ssl.SSLError) as e:
+                outcome["error"] = e
             finally:
                 listener.close()
 
         thread = threading.Thread(target=accept, daemon=True)
         thread.start()
-        self.addCleanup(thread.join, 5)
-        return listener.getsockname()[1]
+        return listener.getsockname()[1], thread, outcome
 
     def connect(self, name, **kw):
-        port = self.serve(name)
-        with mock.patch("socket.create_connection", REAL_CREATE_CONNECTION), \
-                mock.patch.object(bambu, "MQTT_PORT", port), \
-                mock.patch.object(bambu, "load_printers", return_value={}), \
-                mock.patch.object(bambu, "save_printers"):
-            return bambu.live_report({"serial": "SERIAL", "code": "test-code"}, "127.0.0.1", 2, **kw)
+        """Runs live_report against the fake printer and returns what the printer received, after its thread ends."""
+        port, thread, outcome = self.serve(name)
+        try:
+            with mock.patch("socket.create_connection", REAL_CREATE_CONNECTION), \
+                    mock.patch.object(bambu, "MQTT_PORT", port), \
+                    mock.patch.object(bambu, "load_printers", return_value={}), \
+                    mock.patch.object(bambu, "save_printers"):
+                bambu.live_report({"serial": "SERIAL", "code": "test-code"}, "127.0.0.1", 2, **kw)
+        except bambu.MQTTError as e:
+            raised = e
+        else:
+            raised = None
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the fake printer never finished")
+        self.assertNotIsInstance(outcome["error"], socket.timeout, "the fake printer timed out waiting")
+        if outcome["error"] is None:
+            self.assertIsNotNone(outcome["received"], "the fake printer never read from the connection")
+        return raised, outcome["received"] or b""
+
+    def assertNothingSent(self, name, message, **kw):
+        raised, received = self.connect(name, **kw)
+        self.assertEqual(received, b"", "the fake printer received data")
+        self.assertIsInstance(raised, bambu.TrustError)
+        self.assertRegex(str(raised), message)
+
+    def assertConnectSent(self, name, **kw):
+        raised, received = self.connect(name, **kw)
+        self.assertNotIsInstance(raised, bambu.TrustError)  # the fake printer hangs up after CONNECT
+        self.assertTrue(received, "nothing reached the printer")
+        self.assertEqual(received[0] >> 4, 1)
+        self.assertIn(b"test-code", received)
 
     def fingerprint(self, name):
         with open(os.path.join(self.dir, f"{name}.pem")) as f:
             return hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest()
 
     def test_spoofed_self_signed_printer_gets_no_credential(self):
-        with self.assertRaisesRegex(bambu.TrustError, "isn't signed by Bambu's printer CA"):
-            self.connect("spoof", ca_file=self.ca)
-        self.assertNotIn(b"test-code", self.received)
-        self.assertEqual(self.received, b"")
+        self.assertNothingSent("spoof", "isn't signed by Bambu's printer CA", ca_file=self.ca)
 
     def test_certificate_for_another_serial_is_refused(self):
-        with self.assertRaisesRegex(bambu.TrustError, "different device"):
-            self.connect("other", ca_file=self.ca)
-        self.assertEqual(self.received, b"")
+        self.assertNothingSent("other", "different device", ca_file=self.ca)
 
     def test_genuine_printer_gets_the_connect(self):
-        with self.assertRaises(bambu.MQTTError) as caught:
-            self.connect("right", ca_file=self.ca)  # the fake printer hangs up after CONNECT
-        self.assertNotIsInstance(caught.exception, bambu.TrustError)
-        self.assertEqual(self.received[0] >> 4, 1)
-        self.assertIn(b"test-code", self.received)
+        self.assertConnectSent("right", ca_file=self.ca)
 
     def test_missing_ca_refuses_instead_of_trusting_on_first_use(self):
-        with self.assertRaisesRegex(bambu.TrustError, "--fingerprint"):
-            self.connect("spoof", ca_file=os.path.join(self.dir, "missing.pem"))
-        self.assertEqual(self.received, b"")
+        self.assertNothingSent("spoof", "--fingerprint", ca_file=os.path.join(self.dir, "missing.pem"))
 
     def test_explicit_fingerprint(self):
-        with self.assertRaisesRegex(bambu.TrustError, "doesn't match --fingerprint"):
-            self.connect("spoof", fingerprint=self.fingerprint("right"))
-        self.assertEqual(self.received, b"")
-        with self.assertRaises(bambu.MQTTError) as caught:
-            self.connect("spoof", fingerprint=self.fingerprint("spoof"))
-        self.assertNotIsInstance(caught.exception, bambu.TrustError)
-        self.assertIn(b"test-code", self.received)
+        self.assertNothingSent("spoof", "doesn't match --fingerprint", fingerprint=self.fingerprint("right"))
+        self.assertConnectSent("spoof", fingerprint=self.fingerprint("spoof"))
 
 
 class Command(unittest.TestCase):
