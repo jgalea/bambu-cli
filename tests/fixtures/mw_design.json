@@ -1,0 +1,165 @@
+{
+ "id": 1000001,
+ "title": "Example Drone Case",
+ "slug": "example-drone-case",
+ "designCreator": {
+  "name": "ExampleMaker"
+ },
+ "license": "Standard Digital File License",
+ "likeCount": 120,
+ "printCount": 340,
+ "downloadCount": 900,
+ "collectionCount": 50,
+ "commentCount": 12,
+ "createTime": "2026-01-02T10:00:00Z",
+ "updateTime": "2026-02-03T11:00:00Z",
+ "tags": [
+  "case",
+  "drone"
+ ],
+ "defaultInstanceId": 2000001,
+ "summary": "<boostme><boosttitle>Boost</boosttitle></boostme><p>A snug <strong>case</strong> for a small drone.</p><p>Needs 4 M3 screws &amp; 2 magnets.</p>",
+ "designExtension": {
+  "model_files": [
+   {
+    "modelName": "Lid .stl",
+    "modelUrl": "https://cdn.example.com/files/lid.stl?sig=abc",
+    "isDir": false
+   },
+   {
+    "modelName": "Base.stl",
+    "modelUrl": "",
+    "isDir": false
+   }
+  ],
+  "boms_v2": [
+   {
+    "name": "M3x8 screw",
+    "quantity": 4,
+    "url": "https://example.com/m3"
+   }
+  ],
+  "boms_of_other_parts": ""
+ },
+ "instances": [
+  {
+   "id": 2000001,
+   "title": "0.2mm layer, 2 walls",
+   "prediction": 30000,
+   "weight": 300,
+   "instanceCreator": {
+    "name": "ExampleMaker"
+   },
+   "ratingCount": 10,
+   "ratingScoreTotal": 49,
+   "downloadCount": 700,
+   "printCount": 200,
+   "createTime": "2026-01-02T10:00:00Z",
+   "updateTime": "2026-02-03T11:00:00Z",
+   "needAms": true,
+   "labelList": [
+    "good_rate"
+   ],
+   "instanceFilaments": [
+    {
+     "type": "PLA",
+     "color": "#161616",
+     "usedM": "90",
+     "usedG": "290"
+    },
+    {
+     "type": "PLA",
+     "color": "#FFFFFF",
+     "usedM": "3",
+     "usedG": "10"
+    }
+   ],
+   "extention": {
+    "boms": [],
+    "modelInfo": {
+     "compatibility": {
+      "devProductName": "X1 Carbon",
+      "nozzleDiameter": 0.4
+     },
+     "otherCompatibility": [
+      {
+       "devProductName": "X2D"
+      },
+      {
+       "devProductName": "P1S"
+      }
+     ],
+     "plates": [
+      {
+       "index": 1,
+       "name": "",
+       "prediction": 12000,
+       "weight": 140,
+       "filaments": [
+        {
+         "type": "PLA",
+         "color": "#161616",
+         "usedG": "138"
+        }
+       ]
+      },
+      {
+       "index": 2,
+       "name": "",
+       "prediction": 18000,
+       "weight": 160,
+       "filaments": [
+        {
+         "type": "PLA",
+         "color": "#161616",
+         "usedG": "152"
+        },
+        {
+         "type": "PLA",
+         "color": "#FFFFFF",
+         "usedG": "8"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 2000002,
+   "title": "PETG variant",
+   "prediction": 3600,
+   "weight": 40,
+   "instanceCreator": {
+    "name": "Other Maker"
+   },
+   "ratingCount": 0,
+   "ratingScoreTotal": 0,
+   "downloadCount": 5,
+   "printCount": 1,
+   "instanceFilaments": [
+    {
+     "type": "PETG",
+     "color": "#000000",
+     "usedG": "40"
+    }
+   ],
+   "extention": {
+    "modelInfo": {
+     "compatibility": {
+      "devProductName": "P1S",
+      "nozzleDiameter": 0.4
+     },
+     "plates": [
+      {
+       "index": 1,
+       "prediction": 3600,
+       "weight": 40,
+       "filaments": []
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

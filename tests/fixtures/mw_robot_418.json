@@ -1,0 +1,10 @@
+{
+ "error": "We need to confirm that you are not a robot.",
+ "captchaId": "redacted",
+ "apiServers": [
+  "gcaptcha4.geetest.com"
+ ],
+ "staticServers": [
+  "static.geetest.com"
+ ]
+}

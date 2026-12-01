@@ -2,8 +2,10 @@
 """bambu: Bambu Lab cloud account CLI (unofficial API at api.bambulab.com)."""
 import argparse
 import getpass
+import html
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -691,6 +693,348 @@ def cmd_ams(a):
         print(f"{s['slot']:<6} {label:<30} {color:<18} {remain:>5}  {feeds}{'  loaded' if s['loaded'] else ''}")
 
 
+# --- MakerWorld: model details, print profiles, comments and downloads ---
+#
+# Endpoints (all on api.bambulab.com, the same API MakerWorld's web app and Bambu Studio use):
+#   GET /v1/design-service/design/<designId>
+#       model record: title, slug, designCreator, license, counts, tags, summary (HTML), defaultInstanceId,
+#       instances[] (the print profiles; an instance id is what MakerWorld URLs call #profileId-N),
+#       designExtension.model_files[] (raw files, only when the designer published them).
+#       Each instance has weight (g), prediction (seconds), instanceFilaments[], rating counts and
+#       extention.modelInfo {compatibility, otherCompatibility, plates[]}; extention.boms lists hardware.
+#   GET /v1/comment-service/comment?designId=<id>&offset=<n>&limit=<n>
+#       comments on the model. {comments: [...]}
+#   GET /v1/comment-service/rating?instanceId=<id>&offset=<n>&limit=<n>
+#       ratings and reviews of one profile. {total, hits: [...]}
+#   GET /v1/design-service/instance/<instanceId>/f3mf?type=download
+#       needs the account token; answers with a short-lived signed URL for the profile's 3MF.
+# MakerWorld sometimes answers 418 "confirm you are not a robot" (a Geetest check). This tool never tries to
+# pass that check: it stops and tells you to clear it in a browser.
+
+MW_MIN_INTERVAL = 1.0
+MW_DEFAULT_OUT = "~/Downloads/makerworld"
+_mw_last = [0.0]
+
+ROBOT_MESSAGE = ("MakerWorld is asking for a robot check (HTTP 418), so nothing was fetched. Open makerworld.com in your "
+                 "browser while logged in and pass the check, or run 'bambu login' again, then retry.")
+
+
+def mw_get(path, params=None, auth=True):
+    """One GET against the Bambu API, at most about one request a second, backing off on 429."""
+    url = API + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    headers = dict(HEADERS)
+    tok = kc_get() if auth else None
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    for attempt in range(3):
+        wait = MW_MIN_INTERVAL - (time.monotonic() - _mw_last[0])
+        if wait > 0:
+            time.sleep(wait)
+        _mw_last[0] = time.monotonic()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                return json.loads(r.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            if e.code == 418:
+                sys.exit(ROBOT_MESSAGE)
+            if e.code == 429 and attempt < 2:
+                try:
+                    delay = min(60, max(MW_MIN_INTERVAL, float(e.headers.get("Retry-After") or 0)))
+                except (TypeError, ValueError):
+                    delay = 0
+                time.sleep(max(delay, 5 * (attempt + 1)))
+                continue
+            if e.code == 429:
+                sys.exit("MakerWorld is rate limiting this account (HTTP 429). Wait a few minutes and retry.")
+            if e.code == 401:
+                sys.exit("401: token expired or invalid. Run: bambu login")
+            if e.code == 404:
+                sys.exit("Not found on MakerWorld (HTTP 404). Check the model or profile id.")
+            sys.exit(f"HTTP {e.code} from MakerWorld on {path}")
+        except urllib.error.URLError as e:
+            sys.exit(f"Couldn't reach MakerWorld: {e.reason}")
+        except ValueError:
+            sys.exit(f"MakerWorld answered with something that isn't JSON on {path}")
+
+
+def parse_model_ref(ref):
+    """(design id, profile id or None) from a MakerWorld URL, 'ID' or 'ID-slug'. A #profileId-N fragment names a profile."""
+    ref = str(ref).strip()
+    profile = None
+    if "://" in ref or ref.startswith("makerworld.com") or ref.startswith("www.makerworld.com"):
+        u = urllib.parse.urlparse(ref if "://" in ref else "https://" + ref)
+        host = (u.hostname or "").lower()
+        if host != "makerworld.com" and not host.endswith(".makerworld.com"):
+            sys.exit(f"Not a MakerWorld link: {ref}")
+        m = re.search(r"/models/(\d+)", u.path)
+        if not m:
+            sys.exit(f"No model id in {ref}")
+        design = int(m.group(1))
+        pm = re.search(r"profileId-?(\d+)", u.fragment) or re.search(r"profileId=(\d+)", u.query)
+        profile = int(pm.group(1)) if pm else None
+    else:
+        m = re.fullmatch(r"(\d+)(?:-.*)?", ref)
+        if not m:
+            sys.exit(f"Can't read a MakerWorld model from '{ref}'. Pass a makerworld.com link or a model id.")
+        design = int(m.group(1))
+    return design, profile
+
+
+def clean_html(s):
+    s = re.sub(r"(?is)<(boostme|commercialme)>.*?</\1>", " ", s or "")
+    s = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</h\d>", "\n", s)
+    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
+    s = re.sub(r"[ \t\xa0]+", " ", s)
+    return re.sub(r"\s*\n\s*", "\n", s).strip()
+
+
+def short(s, n):
+    s = s.replace("\n", " ")
+    return s if len(s) <= n else s[:n].rsplit(" ", 1)[0] + "..."
+
+
+def fmt_seconds(sec):
+    if not isinstance(sec, (int, float)) or sec <= 0:
+        return None
+    h, m = divmod(int(round(sec / 60)), 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rating(inst):
+    count = inst.get("ratingCount") or 0
+    total = inst.get("ratingScoreTotal") or 0
+    return count, (round(total / count, 2) if count else None)
+
+
+def parse_profile(inst):
+    ext = inst.get("extention") or {}
+    info = ext.get("modelInfo") or {}
+    compat = info.get("compatibility") or {}
+    plates = []
+    for p in info.get("plates") or []:
+        plates.append({"index": p.get("index"), "name": p.get("name") or "", "time_s": p.get("prediction"),
+                       "grams": p.get("weight"),
+                       "filaments": [{"type": f.get("type"), "color": f.get("color"), "grams": _num(f.get("usedG"))}
+                                     for f in p.get("filaments") or []]})
+    count, avg = _rating(inst)
+    return {
+        "id": inst.get("id"), "name": inst.get("title") or "", "designer": (inst.get("instanceCreator") or {}).get("name"),
+        "printer": compat.get("devProductName") or None, "nozzle": compat.get("nozzleDiameter"),
+        "also_compatible": [c.get("devProductName") for c in info.get("otherCompatibility") or [] if c.get("devProductName")],
+        "plates": plates, "plate_count": len(plates), "time_s": inst.get("prediction"), "grams": inst.get("weight"),
+        "filaments": [{"type": f.get("type"), "color": f.get("color"), "grams": _num(f.get("usedG"))}
+                      for f in inst.get("instanceFilaments") or []],
+        "needs_ams": inst.get("needAms"), "rating": avg, "rating_count": count,
+        "downloads": inst.get("downloadCount"), "makes": inst.get("printCount"),
+        "created": inst.get("createTime"), "updated": inst.get("updateTime"),
+        "default": False, "labels": inst.get("labelList") or [],
+    }
+
+
+def parse_hardware(design, instances):
+    """Hardware the designer lists: the model-level BOM plus any profile's. Shapes vary, so keep what's readable."""
+    ext = design.get("designExtension") or {}
+    found = []
+    for src in [ext.get("boms_v2"), ext.get("boms"), ext.get("design_bom")] + [(i.get("extention") or {}).get("boms") for i in instances]:
+        for b in src or []:
+            if isinstance(b, dict):
+                name = b.get("name") or b.get("title") or b.get("bomName") or b.get("partName")
+                if name and name not in [f["name"] for f in found]:
+                    found.append({"name": name, "quantity": b.get("quantity") or b.get("count") or b.get("num"),
+                                  "link": b.get("url") or b.get("link")})
+    other = ext.get("boms_of_other_parts")
+    if isinstance(other, str) and other.strip():
+        found.append({"name": clean_html(other), "quantity": None, "link": None})
+    return found
+
+
+def parse_design(d):
+    default_id = d.get("defaultInstanceId")
+    profiles = [parse_profile(i) for i in d.get("instances") or []]
+    for p in profiles:
+        p["default"] = p["id"] == default_id
+    creator = d.get("designCreator") or {}
+    return {
+        "id": d.get("id"), "title": d.get("title"), "slug": d.get("slug"), "designer": creator.get("name"),
+        "license": d.get("license"), "likes": d.get("likeCount"), "makes": d.get("printCount"),
+        "downloads": d.get("downloadCount"), "collections": d.get("collectionCount"), "comments": d.get("commentCount"),
+        "created": d.get("createTime"), "updated": d.get("updateTime"), "tags": d.get("tags") or [],
+        "description": clean_html(d.get("summary")), "hardware": parse_hardware(d, d.get("instances") or []),
+        "default_profile": default_id, "profiles": profiles,
+        "url": f"https://makerworld.com/en/models/{d.get('id')}" + (f"-{d['slug']}" if d.get("slug") else ""),
+    }
+
+
+def fetch_design(design_id):
+    d = mw_get(f"/v1/design-service/design/{design_id}")
+    if not isinstance(d, dict) or not d.get("id"):
+        sys.exit(f"MakerWorld returned no model for id {design_id}.")
+    return parse_design(d), d
+
+
+def day(s):
+    return (s or "")[:10]
+
+
+def profile_rows(profiles, selected=None):
+    print(f"{'id':>10}   {'name':<44} {'printer':<10} {'plates':>6} {'time':>8} {'grams':>6}  rating   filament")
+    for p in profiles:
+        fil = ", ".join(f"{f['type']} {f['color']} {f['grams']:g}g" if f["grams"] is not None else f"{f['type']} {f['color']}"
+                        for f in p["filaments"])
+        rate = f"{p['rating']:.1f} ({p['rating_count']})" if p["rating"] is not None else "-"
+        mark = "*" if p["id"] == selected else ("d" if p["default"] else " ")
+        print(f"{p['id']:>10} {mark} {short(p['name'], 44):<44} {(p['printer'] or '-'):<10} {p['plate_count']:>6} "
+              f"{fmt_seconds(p['time_s']) or '-':>8} {p['grams'] if p['grams'] is not None else '-':>6}  {rate:<8} {fil}")
+    print("d = designer's default profile" + ("; * = the profile in your link" if selected else ""))
+
+
+def cmd_mw_info(a):
+    design_id, profile_id = parse_model_ref(a.model)
+    m, _ = fetch_design(design_id)
+    if profile_id:
+        m["selected_profile"] = profile_id
+    if a.json:
+        return out(m)
+    print(f"{m['title']}  by {m['designer']}")
+    print(m["url"])
+    print(f"licence: {m['license']}   likes {m['likes']}  makes {m['makes']}  downloads {m['downloads']}  "
+          f"comments {m['comments']}")
+    print(f"created {day(m['created'])}  updated {day(m['updated'])}")
+    if m["tags"]:
+        print("tags: " + ", ".join(m["tags"]))
+    if m["description"]:
+        print("\n" + short(m["description"], 600))
+    if m["hardware"]:
+        print("\nhardware:")
+        for h in m["hardware"]:
+            print(f"  {str(h['quantity']) + ' x ' if h['quantity'] else ''}{h['name']}{'  ' + h['link'] if h['link'] else ''}")
+    print(f"\nprofiles ({len(m['profiles'])}):")
+    profile_rows(m["profiles"], profile_id)
+
+
+def cmd_mw_profiles(a):
+    design_id, profile_id = parse_model_ref(a.model)
+    m, _ = fetch_design(design_id)
+    if a.json:
+        return out({"model": m["id"], "title": m["title"], "profiles": m["profiles"]})
+    print(f"{m['title']}  ({len(m['profiles'])} profiles)")
+    profile_rows(m["profiles"], profile_id)
+
+
+def parse_comment(c):
+    return {"id": c.get("id"), "user": (c.get("user") or {}).get("name"), "created": c.get("createTime"),
+            "text": c.get("content") or "", "likes": c.get("likeCount"), "replies": c.get("replyCount"),
+            "images": len(c.get("images") or []), "designer_reply": bool(c.get("replyByDesignUser"))}
+
+
+def parse_rating(r):
+    return {"id": r.get("id"), "user": (r.get("creator") or {}).get("name"), "created": r.get("createTime"),
+            "stars": r.get("score"), "text": r.get("content") or "", "printed": r.get("successPrinted"),
+            "profile": r.get("instanceId"),
+            "images": len(r.get("images") or []), "likes": r.get("likeCount")}
+
+
+def cmd_mw_comments(a):
+    if a.limit < 1:
+        sys.exit("--limit must be at least 1")
+    design_id, profile_id = parse_model_ref(a.model)
+    comments = mw_get("/v1/comment-service/comment", {"designId": design_id, "offset": 0, "limit": a.limit}).get("comments") or []
+    comments = [parse_comment(c) for c in comments][:a.limit]
+    pid = a.profile or profile_id
+    if not pid:
+        pid = (mw_get(f"/v1/design-service/design/{design_id}") or {}).get("defaultInstanceId")
+    ratings = []
+    if pid:
+        r = mw_get("/v1/comment-service/rating", {"instanceId": pid, "offset": 0, "limit": a.limit})
+        ratings = [parse_rating(x) for x in r.get("hits") or []][:a.limit]
+    if a.json:
+        return out({"model": design_id, "profile": pid, "comments": comments, "ratings": ratings})
+    print(f"comments ({len(comments)}):")
+    for c in comments:
+        print(f"  {day(c['created'])}  {c['user']}{'  [designer replied]' if c['designer_reply'] else ''}")
+        print(f"    {short(c['text'], 400) or '(image only)'}")
+    print(f"\nratings of profile {pid} ({len(ratings)}):")
+    for r in ratings:
+        extra = "" if r["printed"] is None else ("  printed" if r["printed"] else "  not printed")
+        print(f"  {day(r['created'])}  {r['user']}  {r['stars']}/5{extra}")
+        if r["text"]:
+            print(f"    {short(r['text'], 400)}")
+
+
+def safe_part(s):
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", str(s or "")).strip("-.")
+    return s[:80] or "model"
+
+
+def download_name(slug, profile_id, raw_name=None):
+    if raw_name:
+        return f"{safe_part(slug)}--raw--{safe_part(raw_name)}"
+    return f"{safe_part(slug)}--{int(profile_id)}.3mf"
+
+
+def fetch_file(url, dest):
+    """Fetch a signed file URL (no account token is sent to the CDN) and write it atomically."""
+    if urllib.parse.urlparse(url).scheme != "https":
+        sys.exit("MakerWorld gave a download link that isn't https; not fetching it.")
+    tmp = dest + ".part"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=120) as r, open(tmp, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+        os.replace(tmp, dest)
+    except urllib.error.HTTPError as e:
+        if e.code == 418:
+            sys.exit(ROBOT_MESSAGE)
+        sys.exit(f"Download failed: HTTP {e.code}")
+    except urllib.error.URLError as e:
+        sys.exit(f"Download failed: {e.reason}")
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return dest
+
+
+def cmd_mw_download(a):
+    design_id, link_profile = parse_model_ref(a.model)
+    m, raw = fetch_design(design_id)
+    outdir = os.path.expanduser(a.out or MW_DEFAULT_OUT)
+    jobs = []
+    if a.raw:
+        for f in (raw.get("designExtension") or {}).get("model_files") or []:
+            if f.get("modelUrl") and not f.get("isDir"):
+                jobs.append((f["modelUrl"], download_name(m["slug"], None, f.get("modelName") or f.get("modelFileName"))))
+        if not jobs:
+            sys.exit("This model lists no raw files with a download link. Download a profile's 3MF instead.")
+    else:
+        pid = a.profile or link_profile or m["default_profile"]
+        if pid not in [p["id"] for p in m["profiles"]]:
+            sys.exit(f"Profile {pid} isn't on this model. See: bambu mw profiles {design_id}")
+        r = mw_get(f"/v1/design-service/instance/{pid}/f3mf", {"type": "download"})
+        if not isinstance(r, dict) or not r.get("url"):
+            sys.exit("MakerWorld didn't return a download link for that profile.")
+        jobs.append((r["url"], download_name(m["slug"], pid)))
+    os.makedirs(outdir, exist_ok=True)
+    saved = []
+    for url, name in jobs:
+        saved.append(fetch_file(url, os.path.join(outdir, name)))
+    if a.json:
+        return out({"model": design_id, "files": [{"path": p, "bytes": os.path.getsize(p)} for p in saved]})
+    for p in saved:
+        print(f"{p}  ({os.path.getsize(p) / 1e6:.1f} MB)")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="bambu", description=__doc__)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -726,6 +1070,29 @@ def main():
     p.add_argument("--report", metavar="FILE", help="read a saved status report from FILE ('-' for stdin) instead")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_ams)
+
+    mw = sp.add_parser("mw", help="MakerWorld: model details, print profiles, comments and downloads").add_subparsers(dest="sub", required=True)
+    p = mw.add_parser("info", help="model details and its print profiles")
+    p.add_argument("model", help="makerworld.com link (a #profileId-N fragment is honoured) or model id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mw_info)
+    p = mw.add_parser("profiles", help="just the print profiles of a model")
+    p.add_argument("model")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mw_profiles)
+    p = mw.add_parser("download", help="download a profile's 3MF (or the raw files) with your account")
+    p.add_argument("model")
+    p.add_argument("--profile", type=int, help="profile id (default: the one in the link, else the designer's default)")
+    p.add_argument("--raw", action="store_true", help="the model's raw files instead of a sliced profile")
+    p.add_argument("--out", help=f"folder to save into (default {MW_DEFAULT_OUT})")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mw_download)
+    p = mw.add_parser("comments", help="recent comments, plus the ratings of one profile")
+    p.add_argument("model")
+    p.add_argument("--profile", type=int, help="profile whose ratings to show (default: link's, else the default)")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mw_comments)
 
     fp = sp.add_parser("filament", help="filament library (Filament Manager)").add_subparsers(dest="sub", required=True)
     p = fp.add_parser("list", help="spools in your library")

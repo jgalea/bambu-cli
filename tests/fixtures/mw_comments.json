@@ -1,0 +1,28 @@
+{
+ "designId": 1000001,
+ "comments": [
+  {
+   "id": 1,
+   "content": "Lid is a tight fit, sanded it.",
+   "createTime": "2026-02-01T09:00:00Z",
+   "user": {
+    "name": "PrinterFan"
+   },
+   "likeCount": 2,
+   "replyCount": 1,
+   "replyByDesignUser": true,
+   "images": []
+  },
+  {
+   "id": 2,
+   "content": "",
+   "createTime": "2026-01-30T09:00:00Z",
+   "user": {
+    "name": "Quiet"
+   },
+   "images": [
+    {}
+   ]
+  }
+ ]
+}
