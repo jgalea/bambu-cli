@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -57,7 +58,7 @@ def run(argv, routes, token="test-token"):
     opener = fake_open(routes)
     buf, err = io.StringIO(), io.StringIO()
     code = 0
-    with mock.patch("urllib.request.urlopen", opener), mock.patch.object(bambu, "kc_get", lambda: token), \
+    with mock.patch.object(bambu, "http_open", opener), mock.patch.object(bambu, "kc_get", lambda: token), \
             mock.patch.object(bambu.time, "sleep", lambda s: None), \
             mock.patch("sys.argv", ["bambu"] + argv), \
             contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
@@ -170,13 +171,80 @@ class Robot(unittest.TestCase):
     def test_429_backs_off_then_gives_up(self):
         sleeps = []
         opener = fake_open({"/design/1000001": http_error(429)})
-        with mock.patch("urllib.request.urlopen", opener), mock.patch.object(bambu, "kc_get", lambda: "t"), \
+        with mock.patch.object(bambu, "http_open", opener), mock.patch.object(bambu, "kc_get", lambda: "t"), \
                 mock.patch.object(bambu.time, "sleep", sleeps.append):
             with self.assertRaises(SystemExit) as cm:
                 bambu.mw_get("/v1/design-service/design/1000001")
         self.assertIn("rate limiting", cm.exception.code)
         self.assertEqual(len(opener.calls), 3)
         self.assertTrue(any(s >= 5 for s in sleeps))
+
+
+class Hardening(unittest.TestCase):
+    def test_control_chars_stripped_from_comment_text(self):
+        evil = dict(COMMENTS)
+        evil["comments"] = [{"id": 1, "content": "hi \x1b[31mRED\x1b]0;pwn\x07 \x9b2J bye\nline2", "createTime": "2026-02-01T09:00:00Z",
+                             "user": {"name": "Eve\x1b[2J"}}]
+        routes = {"/comment-service/comment?": evil, "/comment-service/rating?": {"hits": []}}
+        code, text, _ = run(["mw", "comments", "1000001", "--profile", "2000001"], routes)
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\x07", text)
+        self.assertNotIn("\x9b", text)
+        self.assertIn("RED", text)
+
+    def test_control_chars_stripped_from_titles(self):
+        d = json.loads(json.dumps(DESIGN))
+        d["title"] = "Case\x1b[31m"
+        d["designCreator"]["name"] = "Ma\x1bker"
+        code, text, _ = run(["mw", "info", "1000001"], {"/design/1000001": d})
+        self.assertNotIn("\x1b", text)
+        self.assertIn("Case[31m  by Maker", text)
+
+    def test_clean_html_edge_cases(self):
+        self.assertEqual(bambu.clean_html(None), "")
+        self.assertEqual(bambu.clean_html(5), "")
+        self.assertEqual(bambu.clean_html("fits nozzle <0.4mm> and a<b"), "fits nozzle <0.4mm> and a<b")
+
+    def test_missing_summary_does_not_crash(self):
+        d = json.loads(json.dumps(DESIGN))
+        d["summary"] = None
+        code, _, _ = run(["mw", "info", "1000001", "--json"], {"/design/1000001": d})
+        self.assertEqual(code, 0)
+
+    def test_ids_must_be_integers(self):
+        for bad in ("../x", "1?x=y", "1/../2", "x1"):
+            with self.assertRaises(SystemExit, msg=bad):
+                bambu.parse_model_ref(bad)
+        for bad in ("1?x=y", "../x", 1.5, True, None):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                bambu.int_id(bad)
+        self.assertEqual(bambu.int_id("2000001"), 2000001)
+
+    def test_redirects_stay_on_https_same_host(self):
+        h = bambu._SameHostHttps()
+        req = urllib.request.Request("https://cdn.example.com/a.3mf")
+        for bad in ("http://cdn.example.com/b", "https://evil.example.net/b"):
+            with self.assertRaises(urllib.error.HTTPError, msg=bad):
+                h.redirect_request(req, io.BytesIO(), 302, "Found", {}, bad)
+        ok = h.redirect_request(req, io.BytesIO(), 302, "Found", {}, "https://cdn.example.com/b")
+        self.assertEqual(ok.full_url, "https://cdn.example.com/b")
+
+    def test_null_json_is_treated_as_empty(self):
+        routes = {"/comment-service/comment?": b"null", "/comment-service/rating?": b"null"}
+        code, text, _ = run(["mw", "comments", "1000001", "--profile", "2000001", "--json"], routes)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(text)["comments"], [])
+
+    def test_small_formatting_cases(self):
+        self.assertEqual(bambu.short("\n\nhello  world", 50), "hello world")
+        self.assertEqual(bambu.fmt_seconds(30), "<1m")
+        self.assertIsNone(bambu.fmt_seconds(0))
+        d = json.loads(json.dumps(DESIGN))
+        d["designExtension"]["boms_v2"] = [{"name": "Spare", "quantity": 0}]
+        self.assertEqual(bambu.parse_design(d)["hardware"][0]["quantity"], 0)
+        d["defaultInstanceId"] = "2000002"
+        self.assertTrue(bambu.parse_design(d)["profiles"][1]["default"])
 
 
 class Download(unittest.TestCase):

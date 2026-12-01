@@ -719,6 +719,37 @@ ROBOT_MESSAGE = ("MakerWorld is asking for a robot check (HTTP 418), so nothing 
                  "browser while logged in and pass the check, or run 'bambu login' again, then retry.")
 
 
+class _SameHostHttps(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to https on the host that was asked, so neither the token nor a download leaves it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(newurl)
+        if new.scheme != "https" or (new.hostname or "").lower() != (old.hostname or "").lower():
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to another host refused", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def http_open(req, timeout=30):
+    return urllib.request.build_opener(_SameHostHttps).open(req, timeout=timeout)
+
+
+def scrub(v):
+    """Drop terminal control characters (C0, DEL, C1) from API text, keeping newlines; recurses into containers."""
+    if isinstance(v, str):
+        return re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", "", v)
+    if isinstance(v, list):
+        return [scrub(x) for x in v]
+    if isinstance(v, dict):
+        return {k: scrub(x) for k, x in v.items()}
+    return v
+
+
+def int_id(v, what="id"):
+    if isinstance(v, bool) or not (isinstance(v, int) or (isinstance(v, str) and v.isascii() and v.isdigit())):
+        sys.exit(f"Not a valid {what}: {v!r}")
+    return int(v)
+
+
 def mw_get(path, params=None, auth=True):
     """One GET against the Bambu API, at most about one request a second, backing off on 429."""
     url = API + path
@@ -734,8 +765,9 @@ def mw_get(path, params=None, auth=True):
             time.sleep(wait)
         _mw_last[0] = time.monotonic()
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
-                return json.loads(r.read().decode() or "{}")
+            with http_open(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                data = json.loads(r.read().decode() or "{}")
+            return data if isinstance(data, dict) else {}
         except urllib.error.HTTPError as e:
             if e.code == 418:
                 sys.exit(ROBOT_MESSAGE)
@@ -782,22 +814,29 @@ def parse_model_ref(ref):
     return design, profile
 
 
+HTML_TAGS = r"(?:p|br|hr|strong|b|em|i|u|s|ul|ol|li|a|span|div|h[1-6]|img|code|pre|blockquote|table|thead|tbody|tr|td|th|sup|sub|font)"
+
+
 def clean_html(s):
-    s = re.sub(r"(?is)<(boostme|commercialme)>.*?</\1>", " ", s or "")
+    if not isinstance(s, str):
+        return ""
+    s = re.sub(r"(?is)<(boostme|commercialme)>.*?</\1>", " ", s)
     s = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</h\d>", "\n", s)
-    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
+    s = html.unescape(re.sub(r"(?i)</?" + HTML_TAGS + r"(?:\s[^<>]*)?/?>", " ", s))
     s = re.sub(r"[ \t\xa0]+", " ", s)
     return re.sub(r"\s*\n\s*", "\n", s).strip()
 
 
 def short(s, n):
-    s = s.replace("\n", " ")
+    s = " ".join(scrub(str(s or "")).split())
     return s if len(s) <= n else s[:n].rsplit(" ", 1)[0] + "..."
 
 
 def fmt_seconds(sec):
-    if not isinstance(sec, (int, float)) or sec <= 0:
+    if not isinstance(sec, (int, float)) or isinstance(sec, bool) or sec <= 0:
         return None
+    if sec < 60:
+        return "<1m"
     h, m = divmod(int(round(sec / 60)), 60)
     return f"{h}h {m:02d}m" if h else f"{m}m"
 
@@ -849,7 +888,7 @@ def parse_hardware(design, instances):
             if isinstance(b, dict):
                 name = b.get("name") or b.get("title") or b.get("bomName") or b.get("partName")
                 if name and name not in [f["name"] for f in found]:
-                    found.append({"name": name, "quantity": b.get("quantity") or b.get("count") or b.get("num"),
+                    found.append({"name": name, "quantity": next((b[k] for k in ("quantity", "count", "num") if b.get(k) is not None), None),
                                   "link": b.get("url") or b.get("link")})
     other = ext.get("boms_of_other_parts")
     if isinstance(other, str) and other.strip():
@@ -861,7 +900,7 @@ def parse_design(d):
     default_id = d.get("defaultInstanceId")
     profiles = [parse_profile(i) for i in d.get("instances") or []]
     for p in profiles:
-        p["default"] = p["id"] == default_id
+        p["default"] = default_id is not None and str(p["id"]) == str(default_id)
     creator = d.get("designCreator") or {}
     return {
         "id": d.get("id"), "title": d.get("title"), "slug": d.get("slug"), "designer": creator.get("name"),
@@ -875,10 +914,10 @@ def parse_design(d):
 
 
 def fetch_design(design_id):
-    d = mw_get(f"/v1/design-service/design/{design_id}")
-    if not isinstance(d, dict) or not d.get("id"):
+    d = mw_get(f"/v1/design-service/design/{int_id(design_id, 'model id')}")
+    if not d.get("id"):
         sys.exit(f"MakerWorld returned no model for id {design_id}.")
-    return parse_design(d), d
+    return scrub(parse_design(d)), d
 
 
 def day(s):
@@ -916,7 +955,7 @@ def cmd_mw_info(a):
     if m["hardware"]:
         print("\nhardware:")
         for h in m["hardware"]:
-            print(f"  {str(h['quantity']) + ' x ' if h['quantity'] else ''}{h['name']}{'  ' + h['link'] if h['link'] else ''}")
+            print(f"  {str(h['quantity']) + ' x ' if h['quantity'] is not None else ''}{h['name']}{'  ' + h['link'] if h['link'] else ''}")
     print(f"\nprofiles ({len(m['profiles'])}):")
     profile_rows(m["profiles"], profile_id)
 
@@ -948,14 +987,15 @@ def cmd_mw_comments(a):
         sys.exit("--limit must be at least 1")
     design_id, profile_id = parse_model_ref(a.model)
     comments = mw_get("/v1/comment-service/comment", {"designId": design_id, "offset": 0, "limit": a.limit}).get("comments") or []
-    comments = [parse_comment(c) for c in comments][:a.limit]
+    comments = [scrub(parse_comment(c)) for c in comments if isinstance(c, dict)][:a.limit]
     pid = a.profile or profile_id
     if not pid:
-        pid = (mw_get(f"/v1/design-service/design/{design_id}") or {}).get("defaultInstanceId")
+        pid = mw_get(f"/v1/design-service/design/{int_id(design_id, 'model id')}").get("defaultInstanceId")
+    pid = int_id(pid, "profile id") if pid else None
     ratings = []
     if pid:
         r = mw_get("/v1/comment-service/rating", {"instanceId": pid, "offset": 0, "limit": a.limit})
-        ratings = [parse_rating(x) for x in r.get("hits") or []][:a.limit]
+        ratings = [scrub(parse_rating(x)) for x in r.get("hits") or [] if isinstance(x, dict)][:a.limit]
     if a.json:
         return out({"model": design_id, "profile": pid, "comments": comments, "ratings": ratings})
     print(f"comments ({len(comments)}):")
@@ -987,7 +1027,7 @@ def fetch_file(url, dest):
         sys.exit("MakerWorld gave a download link that isn't https; not fetching it.")
     tmp = dest + ".part"
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=120) as r, open(tmp, "wb") as f:
+        with http_open(urllib.request.Request(url, headers=HEADERS), timeout=120) as r, open(tmp, "wb") as f:
             while True:
                 chunk = r.read(1 << 20)
                 if not chunk:
@@ -1019,10 +1059,11 @@ def cmd_mw_download(a):
             sys.exit("This model lists no raw files with a download link. Download a profile's 3MF instead.")
     else:
         pid = a.profile or link_profile or m["default_profile"]
-        if pid not in [p["id"] for p in m["profiles"]]:
+        pid = int_id(pid, "profile id")
+        if str(pid) not in [str(p["id"]) for p in m["profiles"]]:
             sys.exit(f"Profile {pid} isn't on this model. See: bambu mw profiles {design_id}")
         r = mw_get(f"/v1/design-service/instance/{pid}/f3mf", {"type": "download"})
-        if not isinstance(r, dict) or not r.get("url"):
+        if not isinstance(r.get("url"), str) or not r["url"]:
             sys.exit("MakerWorld didn't return a download link for that profile.")
         jobs.append((r["url"], download_name(m["slug"], pid)))
     os.makedirs(outdir, exist_ok=True)
